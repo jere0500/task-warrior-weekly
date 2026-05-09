@@ -14,6 +14,8 @@ Options:
     --task-bin PATH     Path to the task binary. Default: ./taskwarrior/src/task
     --data-dir PATH     Path to the Taskwarrior data directory.
                         Default: ~/.task
+    -c, --combined      Combine work sessions and completions into a single
+                        table per day, sorted by end time.
     -h, --help          Show this help message and exit.
 
 Requires: Python 3 (stdlib only), Taskwarrior 2.6.x
@@ -273,7 +275,119 @@ def day_name(date_str):
     return dt.strftime("%A")
 
 
-def print_report(events, year, week, task_meta):
+def make_label(ev):
+    """Build a display label from an event's description and project."""
+    desc = ev["description"]
+    proj = ev["project"]
+    label = desc
+    if proj:
+        label = f"[{proj}] {desc}"
+    if len(label) > 38:
+        label = label[:35] + "..."
+    return label
+
+
+def sort_key_end_time(ev):
+    """Return the end-time timestamp used for sorting in combined mode.
+
+    Work sessions sort by their end_timestamp; completed events by timestamp.
+    """
+    if ev["type"] == "work_session":
+        return ev["end_timestamp"]
+    return ev["timestamp"]
+
+
+def print_day_split(day_events, total_counters):
+    """Print a day in split mode (separate Work Sessions / Completed tables)."""
+    work_events = [e for e in day_events if e["type"] == "work_session"]
+    complete_events = [e for e in day_events if e["type"] == "completed"]
+
+    day_work_secs = 0
+
+    if work_events:
+        print("│")
+        print("│  Work Sessions:")
+        print("│  {:.<40s} {:>10s}  {:>10s}  {:>10s}".format(
+            "Task", "Start", "End", "Duration"))
+        print("│  " + "─" * 66)
+        for ev in work_events:
+            start_dt = datetime.fromtimestamp(ev["timestamp"])
+            end_dt = datetime.fromtimestamp(ev["end_timestamp"])
+            dur = format_duration(ev["duration_secs"])
+            day_work_secs += ev["duration_secs"]
+            total_counters["sessions"] += 1
+
+            print("│  {:<40s} {:>10s}  {:>10s}  {:>10s}".format(
+                make_label(ev),
+                start_dt.strftime("%H:%M:%S"),
+                end_dt.strftime("%H:%M:%S"),
+                dur,
+            ))
+
+    if complete_events:
+        print("│")
+        print("│  Completed Tasks:")
+        print("│  {:.<40s} {:>10s}".format("Task", "Time"))
+        print("│  " + "─" * 50)
+        for ev in complete_events:
+            dt = datetime.fromtimestamp(ev["timestamp"])
+            total_counters["completed"] += 1
+
+            print("│  {:<40s} {:>10s}".format(
+                make_label(ev),
+                dt.strftime("%H:%M:%S"),
+            ))
+
+    return day_work_secs
+
+
+def print_day_combined(day_events, total_counters):
+    """Print a day in combined mode (single table sorted by end time)."""
+    relevant = [e for e in day_events
+                if e["type"] in ("work_session", "completed")]
+    relevant.sort(key=sort_key_end_time)
+
+    day_work_secs = 0
+
+    print("│")
+    print("│  {:.<40s} {:>6s}  {:>10s}  {:>10s}  {:>10s}".format(
+        "Task", "Type", "Start", "End", "Duration"))
+    print("│  " + "─" * 72)
+
+    for ev in relevant:
+        label = make_label(ev)
+
+        if ev["type"] == "work_session":
+            start_dt = datetime.fromtimestamp(ev["timestamp"])
+            end_dt = datetime.fromtimestamp(ev["end_timestamp"])
+            dur = format_duration(ev["duration_secs"])
+            day_work_secs += ev["duration_secs"]
+            total_counters["sessions"] += 1
+
+            print("│  {:<40s} {:>6s}  {:>10s}  {:>10s}  {:>10s}".format(
+                label,
+                "work",
+                start_dt.strftime("%H:%M:%S"),
+                end_dt.strftime("%H:%M:%S"),
+                dur,
+            ))
+
+        elif ev["type"] == "completed":
+            dt = datetime.fromtimestamp(ev["timestamp"])
+            total_counters["completed"] += 1
+
+            print("│  {:<40s} {:>6s}  {:>10s}  {:>10s}  {:>10s}".format(
+                label,
+                "done",
+                "",
+                dt.strftime("%H:%M:%S"),
+                "",
+            ))
+
+    return day_work_secs
+
+
+def print_report(events, year, week, task_meta, combined=False):
     """Print the weekly report to stdout."""
     monday, sunday = get_week_range(year, week)
 
@@ -281,6 +395,8 @@ def print_report(events, year, week, task_meta):
     print(f"  WEEKLY TASK REPORT — {year} Week {week:02d}")
     print(f"  {monday.strftime('%Y-%m-%d')} ({day_name(monday.strftime('%Y-%m-%d'))}) "
           f"to {sunday.strftime('%Y-%m-%d')} ({day_name(sunday.strftime('%Y-%m-%d'))})")
+    if combined:
+        print("  (combined view)")
     print("=" * 72)
 
     if not events:
@@ -289,9 +405,7 @@ def print_report(events, year, week, task_meta):
 
     grouped = group_by_day(events)
 
-    total_work_secs = 0
-    total_sessions = 0
-    total_completed = 0
+    total_counters = {"work_secs": 0, "sessions": 0, "completed": 0}
 
     # Iterate over each day of the week (Monday through Sunday)
     current = monday
@@ -309,60 +423,13 @@ def print_report(events, year, week, task_meta):
         print(f"\n┌─ {day_name(date_str)}, {date_str} "
               f"{'─' * (72 - len(date_str) - len(day_name(date_str)) - 5)}")
 
-        day_work_secs = 0
-
-        # Print work sessions
-        if work_events:
-            print("│")
-            print("│  Work Sessions:")
-            print("│  {:.<40s} {:>10s}  {:>10s}  {:>10s}".format(
-                "Task", "Start", "End", "Duration"))
-            print("│  " + "─" * 66)
-            for ev in work_events:
-                start_dt = datetime.fromtimestamp(ev["timestamp"])
-                end_dt = datetime.fromtimestamp(ev["end_timestamp"])
-                dur = format_duration(ev["duration_secs"])
-                day_work_secs += ev["duration_secs"]
-                total_sessions += 1
-
-                desc = ev["description"]
-                proj = ev["project"]
-                label = f"{desc}"
-                if proj:
-                    label = f"[{proj}] {desc}"
-                if len(label) > 38:
-                    label = label[:35] + "..."
-                print("│  {:<40s} {:>10s}  {:>10s}  {:>10s}".format(
-                    label,
-                    start_dt.strftime("%H:%M:%S"),
-                    end_dt.strftime("%H:%M:%S"),
-                    dur,
-                ))
-
-        # Print completions
-        if complete_events:
-            print("│")
-            print("│  Completed Tasks:")
-            print("│  {:.<40s} {:>10s}".format("Task", "Time"))
-            print("│  " + "─" * 50)
-            for ev in complete_events:
-                dt = datetime.fromtimestamp(ev["timestamp"])
-                total_completed += 1
-
-                desc = ev["description"]
-                proj = ev["project"]
-                label = f"{desc}"
-                if proj:
-                    label = f"[{proj}] {desc}"
-                if len(label) > 38:
-                    label = label[:35] + "..."
-                print("│  {:<40s} {:>10s}".format(
-                    label,
-                    dt.strftime("%H:%M:%S"),
-                ))
+        if combined:
+            day_work_secs = print_day_combined(day_events, total_counters)
+        else:
+            day_work_secs = print_day_split(day_events, total_counters)
 
         if day_work_secs > 0:
-            total_work_secs += day_work_secs
+            total_counters["work_secs"] += day_work_secs
             print("│")
             print(f"│  Day total work time: {format_duration(day_work_secs)}")
 
@@ -373,9 +440,9 @@ def print_report(events, year, week, task_meta):
     print("=" * 72)
     print("  WEEKLY SUMMARY")
     print("=" * 72)
-    print(f"  Total work sessions : {total_sessions}")
-    print(f"  Total work time     : {format_duration(total_work_secs)}")
-    print(f"  Tasks completed     : {total_completed}")
+    print(f"  Total work sessions : {total_counters['sessions']}")
+    print(f"  Total work time     : {format_duration(total_counters['work_secs'])}")
+    print(f"  Tasks completed     : {total_counters['completed']}")
     print("=" * 72)
     print()
 
@@ -395,6 +462,10 @@ def main():
     parser.add_argument(
         "-y", "--year", type=int, default=None,
         help="Year. Defaults to current year."
+    )
+    parser.add_argument(
+        "-c", "--combined", action="store_true", default=False,
+        help="Combine work sessions and completions into a single table per day, sorted by end time."
     )
     parser.add_argument(
         "--task-bin", type=str, default="./taskwarrior/src/task",
@@ -434,7 +505,7 @@ def main():
             ev["project"] = meta.get("project", ev.get("project", ""))
 
     # Print
-    print_report(week_events, year, week, task_meta)
+    print_report(week_events, year, week, task_meta, combined=args.combined)
 
 
 if __name__ == "__main__":
